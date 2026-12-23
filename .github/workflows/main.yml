@@ -1,0 +1,103 @@
+name: Build NEXORA Client 1.1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract NEXORA 1.1 source archive
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "NEXORA_CLIENT_1.1_SOURCE.zip" -File -Recurse | Select-Object -First 1
+          if (!$zip) { throw "NEXORA_CLIENT_1.1_SOURCE.zip was not found in the repository." }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$env:GITHUB_WORKSPACE/source" -Force
+          $scripts = @(Get-ChildItem -Path "$env:GITHUB_WORKSPACE/source" -Filter "nexora.py" -File -Recurse)
+          if ($scripts.Count -ne 1) { throw "Expected exactly one nexora.py in the source archive, found $($scripts.Count)." }
+          $script = $scripts[0]
+          $app = $script.DirectoryName
+          $mod = Join-Path $app "NEXORA_MOD"
+          if (!(Test-Path (Join-Path $mod "build.gradle"))) { throw "NEXORA_MOD/build.gradle was not found." }
+          "APP_DIR=$app" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MOD_DIR=$mod" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up Java 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Set up Gradle 2.14.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '2.14.1'
+
+      - name: Build Forge 1.8.9 mod JAR
+        shell: pwsh
+        run: |
+          Push-Location $env:MOD_DIR
+          try {
+            gradle --no-daemon clean build
+            if ($LASTEXITCODE -ne 0) { throw "Forge mod build failed." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify and stage mod JAR
+        shell: pwsh
+        run: |
+          $jar = Join-Path $env:MOD_DIR "build/libs/NexoraClient-1.1.0.jar"
+          if (!(Test-Path $jar)) { throw "Expected mod JAR was not produced: $jar" }
+          $mods = Join-Path $env:APP_DIR "mods"
+          New-Item -ItemType Directory -Force -Path $mods | Out-Null
+          Copy-Item -LiteralPath $jar -Destination (Join-Path $mods "NexoraClient-1.1.0.jar") -Force
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install launcher dependencies
+        shell: pwsh
+        run: |
+          Push-Location $env:APP_DIR
+          try {
+            python -m pip install --upgrade pip
+            python -m pip install -r requirements.txt pyinstaller
+            if ($LASTEXITCODE -ne 0) { throw "Python dependency installation failed." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build Windows EXE with bundled mod
+        shell: pwsh
+        run: |
+          Push-Location $env:APP_DIR
+          try {
+            python -m PyInstaller --noconfirm --clean --onefile --windowed --name "NEXORA CLIENT" --collect-all minecraft_launcher_lib --collect-all keyring --hidden-import keyring.backends.Windows --add-data "mods/NexoraClient-1.1.0.jar;mods" nexora.py
+            if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
+            if (!(Test-Path "dist/NEXORA CLIENT.exe")) { throw "NEXORA CLIENT.exe was not produced." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Prepare release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/release" | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:APP_DIR "dist/NEXORA CLIENT.exe") -Destination "$env:GITHUB_WORKSPACE/release/NEXORA-CLIENT.exe" -Force
+          Copy-Item -LiteralPath (Join-Path $env:APP_DIR "mods/NexoraClient-1.1.0.jar") -Destination "$env:GITHUB_WORKSPACE/release/NexoraClient-1.1.0.jar" -Force
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXORA-CLIENT-1.1-Windows
+          path: release/*
+          if-no-files-found: error
